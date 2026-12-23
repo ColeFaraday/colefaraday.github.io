@@ -1,9 +1,14 @@
-name: Sync papers from cv repo
+name: Sync from cv repo
 
 on:
   schedule:
     - cron: "47 7 * * *" # daily, 07:47 UTC
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and upload the CV, but do not push or open a PR
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -16,79 +21,126 @@ env:
   BRANCH: auto/sync-papers
   BASE: ${{ github.event.repository.default_branch }}
   GH_TOKEN: ${{ github.token }}
-  BIB: _bibliography/papers.bib
+  DRY_RUN: ${{ inputs.dry_run || false }}
+  # Hash of the cv repo's inputs at the last sync. The CV is only rebuilt when it changes.
+  STAMP: .github/cv-source-hash
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
 
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ github.repository_owner }}/cv
-          path: .cv
-          persist-credentials: false
+      # Build on an open PR's branch, so files pushed to it (e.g. preview images) are kept.
+      - name: Check for changes in cv
+        id: check
+        run: |
+          cp .github/requirements-cv.txt "$RUNNER_TEMP/"
+          if [ "$DRY_RUN" != true ]; then
+            pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')
+            echo "PR=$pr" >> "$GITHUB_ENV"
+            if [ -n "$pr" ]; then
+              git checkout "$BRANCH"
+            else
+              git checkout -B "$BRANCH" --no-track "origin/$BASE"
+            fi
+          fi
+
+          cv="$RUNNER_TEMP/cv"
+          git clone --depth 1 --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY_OWNER/cv" "$cv"
+          hash=$(git -C "$cv" ls-tree -r HEAD -- generate.py cv.yaml templates publications/papers.bib publications/talks.bib assets/slides | sha256sum | cut -d' ' -f1)
+          echo "HASH=$hash" >> "$GITHUB_ENV"
+          if [ "$DRY_RUN" != true ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$hash" ]; then
+            echo "cv has not changed since the last sync." >> "$GITHUB_STEP_SUMMARY"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git -C "$cv" checkout
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/setup-python@v5
+        if: steps.check.outputs.changed == 'true'
         with:
           python-version: "3.13"
 
-      - name: Install and move cv checkout out of the site
+      - name: Generate CV sources
+        if: steps.check.outputs.changed == 'true'
         run: |
-          mv .cv "$RUNNER_TEMP/cv"
-          pip install -r "$RUNNER_TEMP/cv/scripts/requirements-fetch.txt"
+          pip install -r "$RUNNER_TEMP/requirements-cv.txt"
+          cd "$RUNNER_TEMP/cv"
+          # The committed shelf is a macOS database that Linux cannot open. Its values only appear in comments.
+          rm -f scholar_stats.shelf*
+          python -c "import shelve; s = shelve.open('scholar_stats.shelf'); s.update(h_index=0, citations='0'); s.close()"
+          python generate.py cv.yaml --outdir=build
 
-      # Build on an open PR's branch, so files pushed to it (e.g. preview images) are kept.
-      - name: Select branch
+      - name: Build CV PDF
+        if: steps.check.outputs.changed == 'true'
         run: |
-          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')
-          echo "PR=$pr" >> "$GITHUB_ENV"
-          cp "$BIB" "$RUNNER_TEMP/base.bib"
-          if [ -n "$pr" ]; then
-            git checkout "$BRANCH"
-          else
-            git checkout -b "$BRANCH" --no-track "origin/$BASE"
-          fi
-          cp "$BIB" "$RUNNER_TEMP/before.bib"
+          docker run --rm -v "$RUNNER_TEMP/cv:/cv" -w /cv texlive/texlive:latest \
+            latexmk -gg -interaction=nonstopmode -pdflatex=lualatex -pdf -cd- -jobname=build/cv build/cv
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.changed == 'true'
+        with:
+          name: cv
+          path: |
+            ${{ runner.temp }}/cv/build/cv.pdf
+            ${{ runner.temp }}/cv/build/cv.md
 
       - name: Open or update PR
+        if: steps.check.outputs.changed == 'true' && env.DRY_RUN != 'true'
         run: |
-          new="$RUNNER_TEMP/cv/publications/papers.bib"
-          summarise="$RUNNER_TEMP/cv/scripts/summarise_bib_changes.py"
-          # Fails if cv is missing a paper that the site has.
-          python "$summarise" "$RUNNER_TEMP/before.bib" "$new" > "$RUNNER_TEMP/changes.md"
-          if [ ! -s "$RUNNER_TEMP/changes.md" ]; then
-            echo "Nothing new beyond citation counts." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          cv="$RUNNER_TEMP/cv"
+          body="$RUNNER_TEMP/body.md"
+          : > "$body"
+          # Compare with the live site. Fails if cv is missing a paper or talk that the site has.
+          for f in papers talks; do
+            git show "origin/$BASE:_bibliography/$f.bib" > "$RUNNER_TEMP/$f.bib"
+            python "$cv/scripts/summarise_bib_changes.py" "$RUNNER_TEMP/$f.bib" "$cv/publications/$f.bib" > "$RUNNER_TEMP/$f.md"
+            if [ -s "$RUNNER_TEMP/$f.md" ]; then
+              { echo "## ${f^}"; echo; grep -v '^- \[ \] Add ' "$RUNNER_TEMP/$f.md"; } >> "$body"
+            fi
+          done
 
-          cp "$new" "$BIB"
+          # The same files as "make stage" in cv.
+          cp "$cv/build/cv.pdf" assets/pdf/cv.pdf
+          cp "$cv/build/cv.md" _pages/cv.md
+          cp "$cv/publications/papers.bib" "$cv/publications/talks.bib" _bibliography/
+          mkdir -p assets/slides
+          cp -R "$cv/assets/slides/." assets/slides/
+          echo "$HASH" > "$STAMP"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$BIB"
-          git commit -m "Sync papers from cv repo"
+          git add -f assets/pdf/cv.pdf _pages/cv.md _bibliography/papers.bib _bibliography/talks.bib assets/slides "$STAMP"
+          git commit -m "Sync from cv repo"
 
-          body="$RUNNER_TEMP/body.md"
-          python "$summarise" "$RUNNER_TEMP/base.bib" "$new" > "$body"
-          echo "Edit paper details in the cv repo: this file is overwritten by its copy. Preview images and PDFs can be pushed to this branch." >> "$body"
-          missing() { # field, directory
-            sed -n "s/^ *$1 = {\(.*\)},*\$/\1/p" "$BIB" | while read -r f; do
-              case "$f" in *://*) continue ;; esac
-              [ -f "$2/$f" ] || echo "- [ ] Missing $1: \`$2/$f\`"
+          missing() { # bib file, field, directory
+            sed -n "s/^ *$2 = {\(.*\)},*\$/\1/p" "_bibliography/$1.bib" | sort -u | while read -r f; do
+              case "$f" in "" | *://*) continue ;; esac
+              [ -f "$3/$f" ] || echo "- [ ] Missing $2 in $1: \`$3/$f\`"
             done
           }
-          { echo; missing preview assets/img/publication_preview; missing pdf assets/pdf; } >> "$body"
+          {
+            echo "The CV PDF and CV page were rebuilt from the cv repo. Check the PDF before merging."
+            echo
+            echo "Make changes in cv, because its copies overwrite the ones here. Preview images and paper PDFs can be pushed to this branch."
+            echo
+            missing papers preview assets/img/publication_preview
+            missing papers pdf assets/pdf
+            missing talks preview assets/img/publication_preview
+            missing talks slides assets/slides
+          } >> "$body"
 
+          title="Sync from cv repo"
           if [ -n "$PR" ]; then
             git push origin "$BRANCH"
-            gh pr edit "$PR" --body-file "$body"
+            gh pr edit "$PR" --title "$title" --body-file "$body"
           else
             # No open PR, so any remote branch is left over from an old one.
             git push --force origin "$BRANCH"
-            gh pr create --base "$BASE" --head "$BRANCH" --title "Sync papers from cv repo" --body-file "$body"
+            gh pr create --base "$BASE" --head "$BRANCH" --title "$title" --body-file "$body"
           fi
