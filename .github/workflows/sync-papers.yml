@@ -1,0 +1,94 @@
+name: Sync papers from cv repo
+
+on:
+  schedule:
+    - cron: "47 7 * * *" # daily, 07:47 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-papers
+
+env:
+  BRANCH: auto/sync-papers
+  BASE: ${{ github.event.repository.default_branch }}
+  GH_TOKEN: ${{ github.token }}
+  BIB: _bibliography/papers.bib
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/cv
+          path: .cv
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install and move cv checkout out of the site
+        run: |
+          mv .cv "$RUNNER_TEMP/cv"
+          pip install -r "$RUNNER_TEMP/cv/scripts/requirements-fetch.txt"
+
+      # Build on an open PR's branch, so files pushed to it (e.g. preview images) are kept.
+      - name: Select branch
+        run: |
+          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')
+          echo "PR=$pr" >> "$GITHUB_ENV"
+          cp "$BIB" "$RUNNER_TEMP/base.bib"
+          if [ -n "$pr" ]; then
+            git checkout "$BRANCH"
+          else
+            git checkout -b "$BRANCH" --no-track "origin/$BASE"
+          fi
+          cp "$BIB" "$RUNNER_TEMP/before.bib"
+
+      - name: Open or update PR
+        run: |
+          new="$RUNNER_TEMP/cv/publications/papers.bib"
+          summarise="$RUNNER_TEMP/cv/scripts/summarise_bib_changes.py"
+          # Fails if cv is missing a paper that the site has.
+          python "$summarise" "$RUNNER_TEMP/before.bib" "$new" > "$RUNNER_TEMP/changes.md"
+          if [ ! -s "$RUNNER_TEMP/changes.md" ]; then
+            echo "Nothing new beyond citation counts." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          cp "$new" "$BIB"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$BIB"
+          git commit -m "Sync papers from cv repo"
+
+          body="$RUNNER_TEMP/body.md"
+          python "$summarise" "$RUNNER_TEMP/base.bib" "$new" > "$body"
+          echo "Edit paper details in the cv repo: this file is overwritten by its copy. Preview images and PDFs can be pushed to this branch." >> "$body"
+          missing() { # field, directory
+            sed -n "s/^ *$1 = {\(.*\)},*\$/\1/p" "$BIB" | while read -r f; do
+              case "$f" in *://*) continue ;; esac
+              [ -f "$2/$f" ] || echo "- [ ] Missing $1: \`$2/$f\`"
+            done
+          }
+          { echo; missing preview assets/img/publication_preview; missing pdf assets/pdf; } >> "$body"
+
+          if [ -n "$PR" ]; then
+            git push origin "$BRANCH"
+            gh pr edit "$PR" --body-file "$body"
+          else
+            # No open PR, so any remote branch is left over from an old one.
+            git push --force origin "$BRANCH"
+            gh pr create --base "$BASE" --head "$BRANCH" --title "Sync papers from cv repo" --body-file "$body"
+          fi
