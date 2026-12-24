@@ -213,7 +213,7 @@ toc:
 
 ## Publications
 
-<!-- [<a href="https://scholar.google.com/citations?user=x9F8UrwAAAAJ">Google Scholar</a>: 0k+ citations and an h-index of 2] <br> -->
+<!-- [<a href="https://scholar.google.com/citations?user=x9F8UrwAAAAJ">Google Scholar</a>: 0 citations and an h-index of 0] <br> -->
 
 
 
